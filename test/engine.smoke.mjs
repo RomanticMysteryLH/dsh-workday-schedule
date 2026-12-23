@@ -526,6 +526,83 @@ test('adoption: an unmarked record is left alone', async () => {
   await rm(dir, { recursive: true, force: true })
 })
 
+test('adoption: a marked one-shot reminder is never adopted as a task', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wds-'))
+  const calendar = new HolidayCalendar({ dataDir: dir, seedPath })
+  await calendar.whenReady()
+  const store = new TaskStore({ dataDir: dir })
+  await store.load()
+  const schedule = scheduleNew()
+  // Extras and degraded one-shot arms carry the same title suffix as their owning task.
+  await schedule.create({
+    title: '午间起床上班提醒 · 工作日',
+    prompt: 'get up',
+    timing: { kind: 'at', at: { date: '2027-01-31', time: '09:00:00', time_zone: 'Asia/Shanghai' } },
+    target: { kind: 'session', sessionId: 'session-1' },
+  }, 'session-1')
+
+  const ctx = { schedule, logger: { warn() {}, log() {} } }
+  const engine = new WorkdayEngine({ ctx, config, calendar, store, logger: ctx.logger })
+  await engine.tick()
+  await engine.tick()
+
+  assert.equal(store.tasks.length, 0, 'one-shot records must not become tasks')
+  assert.equal(schedule.rows.size, 1, 'the one-shot reminder itself must be left untouched')
+  await rm(dir, { recursive: true, force: true })
+})
+
+test('adoption: a second marked weekly record for the same slot is not adopted', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wds-'))
+  const calendar = new HolidayCalendar({ dataDir: dir, seedPath })
+  await calendar.whenReady()
+  const store = new TaskStore({ dataDir: dir })
+  await store.load()
+  const schedule = scheduleNew()
+  for (let index = 0; index < 2; index += 1) {
+    await schedule.create({
+      title: '午间起床上班提醒 · 工作日',
+      prompt: 'get up',
+      timing: { kind: 'weekly', weekly: { time: '09:00:00', time_zone: 'Asia/Shanghai', weekdays: [1, 2, 3, 4, 5] } },
+      target: { kind: 'session', sessionId: 'session-1' },
+    }, 'session-1')
+  }
+
+  const ctx = { schedule, logger: { warn() {}, log() {} } }
+  const engine = new WorkdayEngine({ ctx, config, calendar, store, logger: ctx.logger })
+  await engine.tick()
+
+  assert.equal(store.tasks.length, 1, 'a duplicate of an existing slot must not start a second task')
+  assert.equal(store.tasks[0].title, '午间起床上班提醒')
+  await rm(dir, { recursive: true, force: true })
+})
+
+test('extras: a stable extras list is not rewritten on every tick', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wds-'))
+  const calendar = new HolidayCalendar({ dataDir: dir, seedPath })
+  await calendar.whenReady()
+  const store = new TaskStore({ dataDir: dir })
+  await store.load()
+  const ctx = { schedule: scheduleNew(), logger: { warn() {}, log() {} } }
+  const engine = new WorkdayEngine({ ctx, config, calendar, store, logger: ctx.logger })
+  const task = store.add(makeTask({ time: '13:30', weekdays: [1, 2, 3, 4, 5] }))
+  await store.save()
+  await engine.reconcile(task, Date.parse('2026-09-25T08:00:00+08:00'))
+  assert.ok((store.get(task.id).extras ?? []).length > 0, 'extras must be materialised first')
+  const first = JSON.stringify(store.get(task.id).extras)
+  const updatedBefore = store.get(task.id).updatedAt
+
+  let saves = 0
+  const originalSave = store.save.bind(store)
+  store.save = async () => { saves += 1; return originalSave() }
+  await engine.reconcile(task, Date.parse('2026-09-25T08:00:30+08:00'))
+  await engine.reconcile(task, Date.parse('2026-09-25T08:01:00+08:00'))
+
+  assert.equal(JSON.stringify(store.get(task.id).extras), first, 'extras must stay the same')
+  assert.equal(store.get(task.id).updatedAt, updatedBefore, 'updatedAt must not churn')
+  assert.equal(saves, 0, 'an unchanged pass must not save tasks.json')
+  await rm(dir, { recursive: true, force: true })
+})
+
 test('deletion: a record deleted outside the plugin stops being managed', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'wds-'))
   const calendar = new HolidayCalendar({ dataDir: dir, seedPath })

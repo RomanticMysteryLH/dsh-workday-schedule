@@ -3,7 +3,7 @@
  * @module dsh-workday-schedule/store
  */
 
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 
@@ -12,6 +12,9 @@ const VERSION = 1
 
 /** Tasks for this plugin, keyed by a stable plugin-local id. */
 export class TaskStore {
+  /** Serialises concurrent saves so an older snapshot can never overwrite a newer one. */
+  #queue = Promise.resolve()
+
   /** @param {{dataDir: string}} options Wiring. */
   constructor(options) {
     this.path = join(options.dataDir, 'tasks.json')
@@ -31,10 +34,35 @@ export class TaskStore {
 
   /** @returns {Promise<void>} */
   async save() {
+    const run = this.#queue.then(() => this.#write())
+    this.#queue = run.catch(() => {})
+    return run
+  }
+
+  /** @returns {Promise<void>} */
+  async #write() {
     await mkdir(dirname(this.path), { recursive: true }).catch(() => {})
-    const tmp = `${this.path}.tmp`
-    await writeFile(tmp, JSON.stringify({ version: VERSION, tasks: this.tasks }, null, 2), 'utf8')
-    await rename(tmp, this.path)
+    const payload = JSON.stringify({ version: VERSION, tasks: this.tasks }, null, 2)
+    // randomUUID: two saves in the same millisecond must not share a temp file.
+    const tmp = `${this.path}.${process.pid}.${randomUUID()}.tmp`
+    await writeFile(tmp, payload, 'utf8')
+    // Windows refuses to replace a file another process momentarily holds open
+    // (indexer / AV scan of a freshly written file) with EPERM/EACCES/EBUSY.
+    // Retry with backoff so a transient lock never turns into a lost or failed save.
+    let lastError
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      try {
+        await rename(tmp, this.path)
+        return
+      } catch (error) {
+        lastError = error
+        if (error?.code !== 'EPERM' && error?.code !== 'EACCES' && error?.code !== 'EBUSY') break
+        if (attempt === 7) break
+        await new Promise(resolve => setTimeout(resolve, 100 * (attempt + 1)))
+      }
+    }
+    await unlink(tmp).catch(() => {})
+    throw lastError
   }
 
   /**

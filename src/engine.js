@@ -435,8 +435,16 @@ export class WorkdayEngine {
         break
       }
     }
-    this.store.update(task.id, { extras: kept })
-    await this.store.save()
+    // The extras list only changes when a new date enters the horizon or an old one
+    // drops out. Saving (and bumping updatedAt) on every 30s tick turns a stable task
+    // into a permanent write stream — and on Windows each rename can hit EPERM.
+    const before = Array.isArray(task.extras) ? task.extras : []
+    const unchanged = before.length === kept.length
+      && kept.every((extra, index) => extra.id === before[index].id && extra.date === before[index].date)
+    if (!unchanged) {
+      this.store.update(task.id, { extras: kept })
+      await this.store.save()
+    }
   }
 
   /**
@@ -591,10 +599,23 @@ export class WorkdayEngine {
    */
   async #adoptMarked() {
     if (!this.#catalogOk) return
-    const known = new Set(this.store.tasks.map(task => task.nativeId).filter(id => typeof id === 'string'))
+    const known = new Set()
+    // A task is uniquely described by its content and rule. Two marked weekly records
+    // with the same slot are duplicates left behind by an older adoption loop; adopting
+    // the second one would double the task and start its own extras fan-out again.
+    const managed = new Set()
+    for (const task of this.store.tasks) {
+      if (typeof task.nativeId === 'string') known.add(task.nativeId)
+      for (const extra of task.extras ?? []) if (typeof extra?.id === 'string') known.add(extra.id)
+      managed.add(this.#slotKey(task))
+    }
     let changed = false
     for (const entry of this.#catalog.values()) {
       if (known.has(entry.id)) continue
+      // Only a recurring `weekly` record is a task. One-shot `at` records are the
+      // engine's own extras / degraded one-shot arms; they carry the same title marker
+      // as their owning task, and adopting one used to start an exponential fan-out.
+      if (entry.kind !== 'weekly') continue
       const marker = WorkdayEngine.readMarker(entry)
       if (marker === undefined) continue
       // A composable rule cannot be reconstructed from the title, so a record carrying
@@ -602,10 +623,16 @@ export class WorkdayEngine {
       if (marker.dayKind === 'rule') continue
       const weekdays = Array.isArray(entry.weekdays) && entry.weekdays.length > 0
         ? [...entry.weekdays]
-        : (marker.dayKind === 'restday' ? [...WEEKEND] : [1, 2, 3, 4, 5])
+        : (marker.dayKind === 'restday' || marker.dayKind === 'restday-first' ? [...WEEKEND] : [1, 2, 3, 4, 5])
       const time = typeof entry.time === 'string' ? entry.time.slice(0, 5) : '09:00'
       const sessionId = entry.target?.sessionId ?? entry.sessionId
       if (typeof sessionId !== 'string') continue
+      const baseWeekdays = (marker.dayKind === 'restday' || marker.dayKind === 'restday-first')
+        ? WEEKEND
+        : weekdays
+      const slot = [marker.title, time, normalizeDayKind(marker.dayKind), [...baseWeekdays].sort((a, b) => a - b).join(','), sessionId].join('\n')
+      if (managed.has(slot)) continue
+      managed.add(slot)
       this.store.add({
         title: marker.title,
         prompt: entry.prompt ?? '',
@@ -625,6 +652,16 @@ export class WorkdayEngine {
       changed = true
     }
     if (changed) await this.store.save()
+  }
+
+  /**
+   * Identity of one task for duplicate detection during adoption.
+   * @param {any} task Task.
+   * @returns {string}
+   */
+  #slotKey(task) {
+    const weekdays = [...this.#baseWeekdays(task)].sort((a, b) => a - b).join(',')
+    return [String(task.title ?? ''), String(task.time ?? ''), normalizeDayKind(task.dayKind), weekdays, String(task.sessionId ?? '')].join('\n')
   }
 
   /**

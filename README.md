@@ -179,9 +179,17 @@ dsh plugin --profile <profile> add dsh-workday-schedule
 ## 开发
 
 ```bash
-npm test                        # 58 条测试
+npm test                        # 67 条测试
 npm run build:seed              # 重新生成内置快照
 ```
+
+## 变更记录
+
+机器可读的全量说明见 `package.json` 的 `versionNote`。
+
+| 版本 | 要点 |
+| --- | --- |
+| **0.3.1** | 修复任务重复收养与 Windows 保存失败：只收养 `weekly` 记录，跳过一次性提醒与已知 extras，并按内容与规则去重；写入改为唯一临时文件名，rename 遇 EPERM/EACCES/EBUSY 时退避重试 8 次，并串行化并发保存；extras 未变化时不再每 30 秒写盘 |
 
 ## 已知边界
 
