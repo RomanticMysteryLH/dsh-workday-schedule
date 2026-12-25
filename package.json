@@ -1,8 +1,8 @@
 {
   "name": "dsh-workday-schedule",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Workday-aware scheduling for DeepSeek Harness: run automation tasks on real working days, skip China statutory holidays, honour 调休 make-up workdays, and compose rules like \"the 2nd working day after a break\".",
-  "versionNote": "0.3.1：修复任务重复收养与 Windows 保存失败。(1) 只收养 weekly 记录，跳过一次性提醒与已知 extras，并按内容与规则去重，避免每条记录再生成自己的 extras 导致指数复制；(2) 写入改为唯一临时文件名，rename 遇 EPERM/EACCES/EBUSY 时退避重试 8 次，并串行化并发保存；(3) extras 未变化时不再每 30 秒写盘。",
+  "versionNote": "0.3.2：自动化任务页一个工作日任务只显示一行。(1) 宿主支持 schedule.run 时，补排日期只记在插件侧，到点用那条唯一的递归记录立即运行一次，不再为每个补排日期各建一次性记录；(2) 旧版本遗留的补排记录在下一次对账时自动删除，插件页面也把它们归并到主任务行；(3) 插件离线期间错过多个补排时只补最后一次，其余记为 missed；(4) 宿主没有 schedule.run 时仍按旧方式建一次性记录，不丢任务。",
   "type": "module",
   "license": "MIT",
   "keywords": [

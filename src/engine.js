@@ -11,8 +11,10 @@
  *   the reminder is paused and resumed afterwards. Pausing before the occurrence means
  *   the excluded day never wakes the model at all.
  * - **Extras**: days the rule wants but the base calendar cannot express (a 调休
- *   weekend workday, a holiday weekday for a rest-day task) get their own one-shot
- *   reminder, kept for a rolling horizon.
+ *   weekend workday, a holiday weekday for a rest-day task) are tracked for a rolling
+ *   horizon. A host with `schedule.run` delivers them by running the task's primary
+ *   record on demand, so the automation-task page keeps showing one row per task;
+ *   a host without it falls back to one one-shot reminder per extra date.
  *
  * When a recurring reminder cannot be created the engine degrades to the older
  * one-shot-per-occurrence behaviour rather than dropping the task.
@@ -399,6 +401,12 @@ export class WorkdayEngine {
 
   /**
    * Keep the rolling set of one-shot reminders for days the base calendar misses.
+   *
+   * When the host can run a record on demand (`schedule.run`), the extra dates are
+   * only stored here and the plugin fires the primary reminder at that time. The
+   * automation-task page then shows one row per task instead of one row for the
+   * recurring reminder plus one for every make-up day. Hosts without `run` keep
+   * the older behaviour: a native one-shot reminder per extra date.
    * @param {any} schedule Schedule service.
    * @param {any} task Task.
    * @param {number} nowMs Current epoch milliseconds.
@@ -413,17 +421,44 @@ export class WorkdayEngine {
       if (!base.includes(isoWeekday(date))) wanted.add(date)
     }
 
+    const selfTriggered = typeof schedule.run === 'function'
+    const armedAt = typeof task.armedAt === 'string' ? Date.parse(task.armedAt) : NaN
+    const overdue = extra => typeof extra?.date === 'string' && typeof task.time === 'string'
+      && zonedInstant(extra.date, task.time, timeZone) <= nowMs
+      // An extra predating the primary record can never fire on its own.
+      && (!Number.isFinite(armedAt) || zonedInstant(extra.date, task.time, timeZone) >= armedAt)
     const kept = []
     for (const extra of task.extras ?? []) {
-      if (wanted.has(extra.date)) {
-        wanted.delete(extra.date)
-        kept.push(extra)
+      if (!extra || typeof extra.date !== 'string') continue
+      const legacy = typeof extra.id === 'string'
+      if (selfTriggered && legacy) {
+        // Leftovers from the one-shot-era layout: remove the native record so the
+        // automation page no longer lists an extra row for this task.
+        await this.#deleteRecord(schedule, task.sessionId, extra.id)
+      }
+      const pendingOverdue = selfTriggered && extra.firedAt === undefined && extra.missedAt === undefined && overdue(extra)
+      if (!wanted.has(extra.date) && !pendingOverdue) {
+        if (!selfTriggered && legacy) {
+          await this.#deleteRecord(schedule, task.sessionId, extra.id)
+        }
         continue
       }
-      await this.#deleteRecord(schedule, task.sessionId, extra.id)
+      wanted.delete(extra.date)
+      if (selfTriggered) {
+        const entry = { date: extra.date }
+        if (typeof extra.firedAt === 'string' && extra.firedAt !== '') entry.firedAt = extra.firedAt
+        if (typeof extra.missedAt === 'string' && extra.missedAt !== '') entry.missedAt = extra.missedAt
+        kept.push(entry)
+      } else {
+        kept.push(extra)
+      }
     }
 
     for (const date of [...wanted].sort()) {
+      if (selfTriggered) {
+        kept.push({ date })
+        continue
+      }
       try {
         const created = await this.#createRecord(schedule, task, {
           kind: 'at',
@@ -438,13 +473,84 @@ export class WorkdayEngine {
     // The extras list only changes when a new date enters the horizon or an old one
     // drops out. Saving (and bumping updatedAt) on every 30s tick turns a stable task
     // into a permanent write stream — and on Windows each rename can hit EPERM.
-    const before = Array.isArray(task.extras) ? task.extras : []
-    const unchanged = before.length === kept.length
-      && kept.every((extra, index) => extra.id === before[index].id && extra.date === before[index].date)
-    if (!unchanged) {
+    const signature = list => JSON.stringify(list.map(extra => ({
+      id: typeof extra?.id === 'string' ? extra.id : null,
+      date: extra?.date ?? null,
+      firedAt: typeof extra?.firedAt === 'string' ? extra.firedAt : null,
+      missedAt: typeof extra?.missedAt === 'string' ? extra.missedAt : null,
+    })))
+    if (signature(task.extras ?? []) !== signature(kept)) {
       this.store.update(task.id, { extras: kept })
       await this.store.save()
     }
+  }
+
+  /**
+   * Fire extra dates that the base recurring record cannot reach.
+   *
+   * The primary record is run on demand (`schedule.run`) instead of spawning
+   * one-shot rows on the automation page. A manual run does not move the
+   * recurring occurrence, so the weekly schedule keeps its own target.
+   *
+   * If the host was away and several extra dates are overdue, only the latest
+   * one is delivered and the earlier ones are marked missed: replaying a backlog
+   * of stale reminders is worse than one catch-up, matching the built-in
+   * scheduler's catch-up behaviour.
+   * @param {any} schedule Schedule service.
+   * @param {any} task Task.
+   * @param {number} nowMs Current epoch milliseconds.
+   */
+  async #fireDueExtras(schedule, task, nowMs) {
+    if (typeof schedule.run !== 'function') return
+    if (typeof task.nativeId !== 'string') return
+    const extras = Array.isArray(task.extras) ? task.extras : []
+    const time = task.time
+    if (typeof time !== 'string') return
+    const armedAt = typeof task.armedAt === 'string' ? Date.parse(task.armedAt) : NaN
+    const due = extras.filter(extra => extra !== null && typeof extra === 'object'
+      && typeof extra.date === 'string'
+      && extra.firedAt === undefined
+      && extra.missedAt === undefined
+      && zonedInstant(extra.date, time, this.config.timeZone) <= nowMs
+      // A task created after today's extra time must not fire immediately; its
+      // recurring record would start at the next occurrence, and so does this.
+      && (!Number.isFinite(armedAt) || zonedInstant(extra.date, time, this.config.timeZone) >= armedAt))
+    if (due.length === 0) return
+    due.sort((left, right) => left.date.localeCompare(right.date))
+    const latest = due[due.length - 1]
+    let delivered = false
+    try {
+      const result = await schedule.run({ id: task.nativeId })
+      if (result !== null && typeof result === 'object' && typeof result.code !== 'string') {
+        delivered = true
+      } else {
+        const code = result !== null && typeof result === 'object' ? result.code : 'no-result'
+        if (code !== 'schedule_execution_pending') {
+          await this.#debug(`extra run ${task.id} ${latest.date} not admitted: ${code}`)
+        }
+      }
+    } catch (error) {
+      await this.#debug(`extra run ${task.id} ${latest.date} failed: ${error?.message ?? error}`)
+    }
+    if (!delivered) return
+    const nowIso = new Date(nowMs).toISOString()
+    // Re-read the list: `schedule.run` can emit schedule/changed and an edit can
+    // land while the delivery is in flight.
+    const current = this.store.get(task.id)
+    const latestList = Array.isArray(current?.extras) ? current.extras : extras
+    const dueDates = new Set(due.map(extra => extra.date))
+    const next = latestList.map(extra => {
+      if (extra === null || typeof extra !== 'object' || typeof extra.date !== 'string') return extra
+      if (extra.date === latest.date && extra.firedAt === undefined && extra.missedAt === undefined) {
+        return { ...extra, firedAt: nowIso }
+      }
+      if (dueDates.has(extra.date) && extra.firedAt === undefined && extra.missedAt === undefined && extra.date !== latest.date) {
+        return { ...extra, missedAt: nowIso }
+      }
+      return extra
+    })
+    this.store.update(task.id, { extras: next })
+    await this.store.save()
   }
 
   /**
@@ -455,7 +561,9 @@ export class WorkdayEngine {
     const schedule = this.#scheduleService()
     if (schedule === undefined) return
     if (typeof task.nativeId === 'string') await this.#deleteRecord(schedule, task.sessionId, task.nativeId)
-    for (const extra of task.extras ?? []) await this.#deleteRecord(schedule, task.sessionId, extra.id)
+    for (const extra of task.extras ?? []) {
+      if (typeof extra?.id === 'string') await this.#deleteRecord(schedule, task.sessionId, extra.id)
+    }
     this.store.update(task.id, { nativeId: null, extras: [], pausedByPlugin: false })
     await this.store.save()
   }
@@ -521,7 +629,6 @@ export class WorkdayEngine {
       } catch (error) {
         await this.#debug(`pause ${task.id} failed: ${error?.message ?? error}`)
       }
-      return
     }
 
     if (!suppressed && status === 'paused' && task.pausedByPlugin === true) {
@@ -535,6 +642,10 @@ export class WorkdayEngine {
         await this.#debug(`resume ${task.id} failed: ${error?.message ?? error}`)
       }
     }
+    // Extras are delivered through the primary record. A user pause returned above;
+    // a plugin pause only suppresses the base occurrence, so an extra date the rule
+    // wants may still fire through the same record.
+    await this.#fireDueExtras(schedule, task, nowMs)
   }
 
   /**
@@ -695,7 +806,10 @@ export class WorkdayEngine {
       nextRunReason: next === null ? null : next.reason,
       skippedAhead: next === null ? [] : next.skipped.slice(0, 6),
       nativeRecurring: this.#baseWeekdays(task),
-      extraOneShots: (task.extras ?? []).map(extra => extra.date),
+      extraOneShots: (task.extras ?? [])
+        .filter(extra => extra !== null && typeof extra === 'object'
+          && typeof extra.date === 'string' && extra.firedAt === undefined && extra.missedAt === undefined)
+        .map(extra => extra.date),
       pausedForHoliday: task.pausedFor ?? null,
       reportAfterRun: task.reportAfterRun === true,
       disabledReason: task.disabledReason ?? null,

@@ -145,6 +145,7 @@ export function buildPlan(input) {
       // The page lists tasks from the native catalog, whose ids differ from these task
       // ids, so it needs the native record ids to colour a row with the same colour the
       // calendar uses for the same task.
+      primaryNativeId: typeof task.nativeId === 'string' ? task.nativeId : null,
       nativeIds: [
         ...(typeof task.nativeId === 'string' ? [task.nativeId] : []),
         ...(task.extras ?? []).map(extra => extra.id).filter(id => typeof id === 'string'),

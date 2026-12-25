@@ -1,10 +1,11 @@
 /**
  * Workday-aware scheduling for DeepSeek Harness.
  *
- * The plugin never delivers a reminder itself. For every enabled task it keeps exactly
- * one future one-shot reminder in the built-in Schedule, so the shipped delivery, the
- * automation-task page, and restart behaviour all stay authoritative. After a reminder
- * fires, the next occurrence under the holiday / 调休 rule is armed automatically.
+ * The plugin never delivers a reminder itself. For every enabled task it keeps one
+ * recurring reminder in the built-in Schedule, so the shipped delivery, the
+ * automation-task page, and restart behaviour all stay authoritative. Suppressed days
+ * are paused; days the base calendar cannot reach are run on demand through the same
+ * recurring reminder, keeping one row per task on the automation-task page.
  *
  * Holiday data refreshes silently in the background: no setting, no notification, and a
  * failed refresh simply leaves the previous snapshot in force.

@@ -2643,6 +2643,37 @@ window.__ModuleLoader__.load({
         }
 
         /**
+         * 原生记录 id → 它所属任务的主记录 id（补排记录映射到主记录）。
+         * 旧版本给每个补排日期建过独立的一次性记录；这些记录不应再作为独立任务显示。
+         * @returns {Object<string, string>} 记录 id → 主记录 id。
+         */
+        function extraToPrimary() {
+          var map = {}
+          var tasks = (plan && plan.tasks) || []
+          for (var i = 0; i < tasks.length; i += 1) {
+            var primary = tasks[i].primaryNativeId
+            var ids = tasks[i].nativeIds || []
+            // Older Hosts report no primaryNativeId; the first id is the primary by construction.
+            if (typeof primary !== 'string' || primary === '') primary = ids[0]
+            if (typeof primary !== 'string' || primary === '') continue
+            for (var j = 0; j < ids.length; j += 1) {
+              if (ids[j] !== primary) map[ids[j]] = primary
+            }
+          }
+          return map
+        }
+
+        /** 去掉补排记录后的任务列表：一个任务只留一行。 */
+        function visibleEntries(list, extraMap) {
+          var out = []
+          for (var i = 0; i < list.length; i += 1) {
+            if (extraMap[list[i].id] !== undefined) continue
+            out.push(list[i])
+          }
+          return out
+        }
+
+        /**
          * 一个原生任务的色点颜色。
          * 没有对应到 plan 任务时（例如不是本插件管理的任务）按标题取色，保证稳定。
          * @param {any} entry catalog 条目。
@@ -3098,19 +3129,22 @@ window.__ModuleLoader__.load({
           // The list leads the page and stays open; only a long list is capped, because
           // hiding the tasks the user came for behind a toggle was the wrong default.
           var LIMIT = 8
-          var overLimit = entries.length > LIMIT
-          var visible = overLimit && !tasksOpen ? entries.slice(0, LIMIT) : entries
+          // One task is one row: legacy one-shot extra records fold into their primary.
+          var extraMap = extraToPrimary()
+          var rows = visibleEntries(entries, extraMap)
+          var overLimit = rows.length > LIMIT
+          var visible = overLimit && !tasksOpen ? rows.slice(0, LIMIT) : rows
 
           var header = h(
             'div',
             { style: S.sectionHead },
-            h('span', { style: S.h3 }, '任务列表（' + entries.length + '）'),
+            h('span', { style: S.h3 }, '任务列表（' + rows.length + '）'),
             overLimit
               ? h('button', {
                 type: 'button',
                 style: S.btn,
                 onClick: function () { setTasksOpen(!tasksOpen) },
-              }, tasksOpen ? '只看前 ' + LIMIT + ' 个' : '显示全部 ' + entries.length + ' 个')
+              }, tasksOpen ? '只看前 ' + LIMIT + ' 个' : '显示全部 ' + rows.length + ' 个')
               : null,
           )
 
@@ -3122,7 +3156,7 @@ window.__ModuleLoader__.load({
               h('div', null, taskError || '无法加载任务'),
               h('div', { style: { marginTop: 10 } },
                 h('button', { type: 'button', style: S.btn, onClick: function () { fetchTasks() } }, '重试')))
-          } else if (entries.length === 0) {
+          } else if (rows.length === 0) {
             body = h('div', { style: S.empty },
               h('div', null, '还没有任何工作日 / 休息日任务'),
               h('div', { style: { marginTop: 10 } },

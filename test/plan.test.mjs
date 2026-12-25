@@ -125,6 +125,7 @@ test('plan: tasks expose native record ids so the list can reuse the calendar co
   const exposed = plan.tasks.find(entry => entry.id === task.id)
   assert.ok(exposed, 'the task must appear in plan.tasks')
   assert.deepEqual(exposed.nativeIds, ['schedule-primary', 'schedule-extra-1'])
+  assert.equal(exposed.primaryNativeId, 'schedule-primary', 'the page needs the owning record id to fold legacy extras')
   await rm(dir, { recursive: true, force: true })
 })
 

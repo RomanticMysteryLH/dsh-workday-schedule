@@ -295,8 +295,7 @@ test('suppression: the reminder resumes once the holiday window is over', async 
   assert.equal(store.get(task.id).pausedByPlugin, false)
   await rm(dir, { recursive: true, force: true })
 })
-
-test('extras: a 调休 weekend workday gets its own one-shot reminder', async () => {
+test('extras: a 调休 weekend workday is recorded as an extra date', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'wds-'))
   const calendar = new HolidayCalendar({ dataDir: dir, seedPath })
   await calendar.whenReady()
@@ -312,11 +311,112 @@ test('extras: a 调休 weekend workday gets its own one-shot reminder', async ()
 
   const extras = (store.get(task.id).extras ?? []).map(extra => extra.date)
   assert.ok(extras.includes('2026-10-10'), `expected an extra for 2026-10-10, got ${extras.join(',')}`)
+  // The host without a `run` method keeps the old one-shot materialisation.
   const rows = [...ctx.schedule.rows.values()].filter(row => row.record.kind === 'at')
-  assert.ok(rows.length > 0, 'extras must be materialised as one-shot reminders')
+  assert.ok(rows.length > 0, 'a host without run must still get one-shot reminders')
   await rm(dir, { recursive: true, force: true })
 })
 
+test('extras: a host with run() keeps a single native row and fires extras itself', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wds-'))
+  const calendar = new HolidayCalendar({ dataDir: dir, seedPath })
+  await calendar.whenReady()
+  const store = new TaskStore({ dataDir: dir })
+  await store.load()
+  const schedule = scheduleNew()
+  const ran = []
+  schedule.run = async request => { ran.push(request.id); return { id: request.id } }
+  const ctx = { schedule, logger: { warn() {}, log() {} } }
+  const engine = new WorkdayEngine({ ctx, config, calendar, store, logger: ctx.logger })
+  // 2026-10-10 is a Saturday make-up workday, which a Mon-Fri weekly rule cannot reach.
+  const task = store.add(makeTask({ time: '13:30', weekdays: [1, 2, 3, 4, 5] }))
+  await store.save()
+  await engine.reconcile(task, Date.parse('2026-09-25T08:00:00+08:00'))
+
+  const rows = [...ctx.schedule.rows.values()]
+  assert.equal(rows.filter(row => row.record.kind === 'weekly').length, 1, 'the task is carried by one recurring row')
+  assert.equal(rows.length, 1, `the automation page must show one row, got ${rows.length}`)
+  const extras = store.get(task.id).extras ?? []
+  assert.ok(extras.some(extra => extra.date === '2026-10-10'), 'the extra date must still be tracked')
+  assert.ok(extras.every(extra => !('id' in extra)), 'no native record id is stored for a self-triggered extra')
+
+  // On the make-up day the primary row is run on demand, and the date is marked done.
+  await engine.reconcile(task, Date.parse('2026-10-10T13:31:00+08:00'))
+  assert.deepEqual(ran, [store.get(task.id).nativeId])
+  const fired = (store.get(task.id).extras ?? []).find(extra => extra.date === '2026-10-10')
+  assert.ok(typeof fired.firedAt === 'string', 'the delivered extra must be marked')
+  // A second reconcile must not fire it again.
+  const before = ran.length
+  await engine.reconcile(task, Date.parse('2026-10-10T13:32:00+08:00'))
+  assert.equal(ran.length, before, 'an extra fires only once')
+  await rm(dir, { recursive: true, force: true })
+})
+
+test('extras: stale extras delivered after downtime collapse into the latest date', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wds-'))
+  const calendar = new HolidayCalendar({ dataDir: dir, seedPath })
+  await calendar.whenReady()
+  const store = new TaskStore({ dataDir: dir })
+  await store.load()
+  const schedule = scheduleNew()
+  const ran = []
+  schedule.run = async request => { ran.push(request.id); return { id: request.id } }
+  const ctx = { schedule, logger: { warn() {}, log() {} } }
+  const engine = new WorkdayEngine({ ctx, config, calendar, store, logger: ctx.logger })
+  const task = store.add(makeTask({ time: '10:00', weekdays: [1, 2, 3, 4, 5] }))
+  await store.save()
+  // Pin "now" before the extra dates so the task is armed before them.
+  await engine.reconcile(task, Date.parse('2026-09-20T08:00:00+08:00'))
+  store.update(task.id, {
+    extras: [
+      { date: '2026-09-25' },
+      { date: '2026-10-10' },
+    ],
+  })
+  await store.save()
+  const now = Date.parse('2026-10-11T08:00:00+08:00')
+  await engine.reconcile(task, now)
+  assert.equal(ran.length, 1, 'only one catch-up delivery is issued')
+  const extras = store.get(task.id).extras ?? []
+  const latest = extras.find(extra => extra.date === '2026-10-10')
+  assert.ok(latest && typeof latest.firedAt === 'string', 'the latest extra is delivered')
+  assert.ok(extras.every(extra => extra.firedAt !== undefined || extra.missedAt !== undefined || extra.date > '2026-10-11'),
+    'older overdue extras are marked as missed rather than kept pending')
+  await rm(dir, { recursive: true, force: true })
+})
+
+test('extras: legacy one-shot rows are removed when the host can run()', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wds-'))
+  const calendar = new HolidayCalendar({ dataDir: dir, seedPath })
+  await calendar.whenReady()
+  const store = new TaskStore({ dataDir: dir })
+  await store.load()
+  const schedule = scheduleNew()
+  schedule.run = async request => ({ id: request.id })
+  const created = await schedule.create({
+    title: '午间提醒 · 工作日',
+    prompt: 'p',
+    timing: { kind: 'weekly', weekly: { time: '13:30:00', time_zone: 'Asia/Shanghai', weekdays: [1, 2, 3, 4, 5] } },
+    target: { kind: 'session', sessionId: 'session-1' },
+  }, 'session-1')
+  const extra = await schedule.create({
+    title: '午间提醒 · 工作日',
+    prompt: 'p',
+    timing: { kind: 'at', at: { date: '2026-10-10', time: '13:30:00', time_zone: 'Asia/Shanghai' } },
+    target: { kind: 'session', sessionId: 'session-1' },
+  }, 'session-1')
+  const task = store.add(makeTask({ title: '午间提醒', time: '13:30', nativeId: created.id, extras: [{ id: extra.id, date: '2026-10-10' }] }))
+  await store.save()
+  const ctx = { schedule, logger: { warn() {}, log() {} } }
+  const engine = new WorkdayEngine({ ctx, config, calendar, store, logger: ctx.logger })
+  await engine.reconcile(task, Date.parse('2026-09-25T08:00:00+08:00'))
+  const rows = [...schedule.rows.values()]
+  assert.equal(rows.length, 1, 'only the weekly row remains')
+  assert.equal(rows[0].record.kind, 'weekly')
+  assert.ok((store.get(task.id).extras ?? []).some(extra => extra.date === '2026-10-10'), 'the date stays scheduled')
+  assert.equal((store.get(task.id).extras ?? []).some(extra => 'id' in extra), false)
+  await rm(dir, { recursive: true, force: true })
+})
 test('manual pause: a reminder paused by the user pauses the task instead of being resumed', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'wds-'))
   const calendar = new HolidayCalendar({ dataDir: dir, seedPath })
